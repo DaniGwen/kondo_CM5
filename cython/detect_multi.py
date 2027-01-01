@@ -2,6 +2,7 @@ import sys
 import asyncio
 import time
 import faulthandler
+import argparse
 
 # Hardware Libraries
 from pykondo import Kondo
@@ -29,6 +30,11 @@ TARGET_LOSS_MIN_FRAMES = 3
 TURN_SETTLE_SECONDS = 3.0
 VISION_STATUS_INTERVAL = 2.0
 VISION_STALL_DIAGNOSTIC_SECONDS = 15.0
+TRACKING_CAMERA_RESOLUTION = (640, 480)
+PERSON_ACQUIRE_SCORE = 0.35
+PERSON_KEEP_SCORE = 0.25
+FACE_ACQUIRE_SCORE = 0.50
+FACE_KEEP_SCORE = 0.35
 
 # Shared State
 state = {
@@ -42,6 +48,11 @@ state = {
     "current_tilt": head_tracking.TILT_CENTER,
     "return_steps_pending": 0,
     "tracking_active": False,
+    "tracking_interval": 0.15,
+    "tracking_gain_pan": 15.0,
+    "tracking_max_pan_step": 4.0,
+    "tracking_vertical_anchor": 0.35,
+    "distance_sensor_enabled": True,
     # STRICT FILTER: The robot will only track humans.
     "target_priorities": ["person"],
 }
@@ -67,6 +78,31 @@ class TargetLoss:
             and self.missed_frames >= TARGET_LOSS_MIN_FRAMES
         )
         return elapsed, confirmed
+
+
+class CandidateLock:
+    """Require consecutive plausible detections before commanding the head."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.center = None
+        self.matches = 0
+
+    def accept(self, candidate, width, height, tracking, acquire_score, keep_score):
+        minimum = keep_score if tracking else acquire_score
+        if candidate is None or candidate.score < minimum:
+            self.reset()
+            return False
+        x, y, w, h = candidate.bbox
+        center = ((x + w / 2) / width, (y + h / 2) / height)
+        if self.center is None or max(abs(a - b) for a, b in zip(center, self.center)) > 0.20:
+            self.matches = 1
+        else:
+            self.matches += 1
+        self.center = center
+        return self.matches >= (2 if tracking else 3)
 
 
 def reset_search():
@@ -113,7 +149,7 @@ async def idle_manager_task(mc, ms):
             continue
         idle_time = time.time() - state["last_face_seen_time"]
 
-        if idle_time > SIT_DOWN_THRESHOLD and not state["is_sitting"]:
+        if state["distance_sensor_enabled"] and idle_time > SIT_DOWN_THRESHOLD and not state["is_sitting"]:
             print(f"Idle for {idle_time:.1f}s. Sitting Down...")
 
             if state.get("needs_home_reset", False):
@@ -153,17 +189,22 @@ async def idle_manager_task(mc, ms):
         await asyncio.sleep(5.0 if state["is_sitting"] else 1.0)
 
 
-async def detect_logic(mc, ms):
-    print(f"{COLOR_MAGENTA}Loading Multi-Object Vision Model...{COLOR_RESET}")
-    detector = VisionBridge(models.OBJECT_DETECTION_MODEL)
-    frames = detector.get_frames(size=CAMERA_RESOLUTION)
+async def detect_logic(mc, ms, face_mode=False):
+    model_path = models.FACE_DETECTION_MODEL if face_mode else models.OBJECT_DETECTION_MODEL
+    print(f"{COLOR_MAGENTA}Loading {'Face' if face_mode else 'Multi-Object'} Vision Model...{COLOR_RESET}")
+    detector = VisionBridge(model_path)
+    frames = detector.get_frames(size=TRACKING_CAMERA_RESOLUTION)
 
-    label_map = load_labels(models.OBJECT_DETECTION_LABELS)
+    label_map = {0: "face"} if face_mode else load_labels(models.OBJECT_DETECTION_LABELS)
+    acquire_score = FACE_ACQUIRE_SCORE if face_mode else PERSON_ACQUIRE_SCORE
+    keep_score = FACE_KEEP_SCORE if face_mode else PERSON_KEEP_SCORE
+    state["tracking_vertical_anchor"] = 0.5 if face_mode else 0.35
     print(
         f"{COLOR_MAGENTA}Multi-Object Vision System Ready. (Tracking Debug: ON){COLOR_RESET}"
     )
 
     target_loss = TargetLoss()
+    candidate_lock = CandidateLock()
     last_target_pan = None
     search_not_before = 0.0
     first_frame = True
@@ -202,6 +243,7 @@ async def detect_logic(mc, ms):
                 print(f"{COLOR_RED}[WARNING] Camera stream ended! Reconnecting...{COLOR_RESET}")
                 rotate_head_event.clear()
                 target_loss.reset()
+                candidate_lock.reset()
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -211,12 +253,13 @@ async def detect_logic(mc, ms):
                 await asyncio.sleep(1.0)
                 faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
                 # Reinitialize the generator to force OpenCV to reconnect to the hardware
-                frames = detector.get_frames(size=CAMERA_RESOLUTION)
+                frames = detector.get_frames(size=TRACKING_CAMERA_RESOLUTION)
                 continue
            except Exception as e:
                 print(f"{COLOR_RED}[ERROR] Camera feed dropped! Reconnecting...{COLOR_RESET}")
                 rotate_head_event.clear()
                 target_loss.reset()
+                candidate_lock.reset()
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -225,7 +268,7 @@ async def detect_logic(mc, ms):
                 last_status_time = None
                 await asyncio.sleep(1.0)
                 faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
-                frames = detector.get_frames(size=CAMERA_RESOLUTION)
+                frames = detector.get_frames(size=TRACKING_CAMERA_RESOLUTION)
                 continue
 
             # ---------- EVERYTHING ELSE ----------
@@ -234,41 +277,55 @@ async def detect_logic(mc, ms):
                     print(f"[VISION] Frame received ({frame_width}x{frame_height}); running first inference...", flush=True)
                 all_objects = detector.get_objects(frame, threshold=0.15)
                 if first_frame:
-                    print(f"[VISION] First inference completed: {len(all_objects)} object(s). Reading RCB-4 sensors...", flush=True)
+                    print(f"[VISION] First inference completed: {len(all_objects)} object(s).", flush=True)
+                    if state["distance_sensor_enabled"]:
+                        print("[VISION] Reading RCB-4 foot sensors...", flush=True)
                     # Do not count torque/home/model/camera startup as target loss.
                     state["last_face_seen_time"] = time.time()
                     state["last_target_seen_time"] = state["last_face_seen_time"]
                 dist = state["distance_cm"]
-                rcb4_sensor_reader.update_foot_sensors(mc, state)
+                if state["distance_sensor_enabled"]:
+                    rcb4_sensor_reader.update_foot_sensors(mc, state)
                 if first_frame:
-                    print("[VISION] First RCB-4 sensor read completed.", flush=True)
+                    print("[VISION] First RCB-4 sensor read completed." if state["distance_sensor_enabled"] else "[VISION] Distance sensor disabled; head tracking only.", flush=True)
                     first_frame = False
                 frame_count += 1
 
                 tracking_target = None
                 tracking_target_name = ""
 
-                for priority_label in state["target_priorities"]:
-                    candidates = []
-                    for obj in all_objects:
-                        obj_id = getattr(obj, 'id', None)
-                        detected_name = str(label_map.get(obj_id, getattr(obj, 'label', ''))).lower()
-                        if detected_name == priority_label.lower():
-                            candidates.append(obj)
-                    if candidates:
-                        tracking_target = max(candidates, key=lambda obj: getattr(obj, 'score', 0.0))
-                        tracking_target_name = priority_label.lower()
-                        break
+                if face_mode:
+                    if all_objects:
+                        tracking_target = max(all_objects, key=lambda obj: obj.score)
+                        tracking_target_name = "face"
+                else:
+                    for priority_label in state["target_priorities"]:
+                        candidates = []
+                        for obj in all_objects:
+                            obj_id = getattr(obj, 'id', None)
+                            detected_name = str(label_map.get(obj_id, getattr(obj, 'label', ''))).lower()
+                            if detected_name == priority_label.lower():
+                                candidates.append(obj)
+                        if candidates:
+                            tracking_target = max(candidates, key=lambda obj: getattr(obj, 'score', 0.0))
+                            tracking_target_name = priority_label.lower()
+                            break
+
+                best_candidate = tracking_target
+                if not candidate_lock.accept(
+                    best_candidate, frame_width, frame_height,
+                    state["tracking_active"], acquire_score, keep_score
+                ):
+                    tracking_target = None
 
                 now = time.monotonic()
                 if last_status_time is None or now - last_status_time >= VISION_STATUS_INTERVAL:
-                    target_status = (
-                        f"{tracking_target_name} ({tracking_target.score:.2f})"
-                        if tracking_target else "none"
-                    )
+                    target_status = f"{tracking_target_name} ({tracking_target.score:.2f})" if tracking_target else "none"
+                    candidate_status = f"{best_candidate.score:.2f}" if best_candidate else "none"
+                    distance_status = f"{dist:.1f} cm" if state["distance_sensor_enabled"] else "disabled"
                     print(
                         f"[VISION] Frame {frame_count} | Objects: {len(all_objects)} | "
-                        f"Target: {target_status} | Distance: {dist:.1f} cm | "
+                        f"Candidate: {candidate_status} | Target: {target_status} | Distance: {distance_status} | "
                         f"Search stage: {state.get('search_stage', 0)} | Motion busy: {mc.locked()}",
                         flush=True,
                     )
@@ -290,12 +347,14 @@ async def detect_logic(mc, ms):
                 else:
                     vision.draw_objects(frame, all_objects, labels=label_map)
 
-                obstacle_active = await behaviors.check_obstacle_safety(
-                    dist, state, mc, ms, rotate_head_event
-                )
+                obstacle_active = False
+                if state["distance_sensor_enabled"]:
+                    obstacle_active = await behaviors.check_obstacle_safety(
+                        dist, state, mc, ms, rotate_head_event
+                    )
 
                 if tracking_target:
-                    if not obstacle_active:
+                    if state["distance_sensor_enabled"] and not obstacle_active:
                         if await behaviors.handle_wake_up(state, mc, ms, rotate_head_event):
                             continue
 
@@ -334,7 +393,8 @@ async def detect_logic(mc, ms):
                             rotate_head_event.clear()
                             if not mc.locked() and time.monotonic() >= search_not_before:
                                 turned = False
-                                if last_target_pan is not None and state["search_stage"] == 0:
+                                if (state["distance_sensor_enabled"] and 2.0 < dist < 999.0
+                                    and last_target_pan is not None and state["search_stage"] == 0):
                                     turned = await behaviors.handle_lost_face_turn(
                                         idle_time, state, mc, pan=last_target_pan
                                     )
@@ -343,7 +403,8 @@ async def detect_logic(mc, ms):
                                 else:
                                     await behaviors.handle_persistent_search(idle_time, state, mc, ms)
 
-                await manual_servo_controller.handle_dynamic_lean(state, mc)
+                if state["distance_sensor_enabled"]:
+                    await manual_servo_controller.handle_dynamic_lean(state, mc)
 
            except Exception as e:
                 import traceback
@@ -359,12 +420,13 @@ async def detect_logic(mc, ms):
             frames.close()
 
 
-async def main():
+async def main(face_mode=False, distance_sensor_enabled=True):
     print(
         f"{COLOR_MAGENTA}--- Robot Control System Init (Multi-Target Mode) ---{COLOR_RESET}"
     )
 
-    system_utils.setup_gpio()
+    state["distance_sensor_enabled"] = distance_sensor_enabled
+    system_utils.setup_gpio(enable_distance_sensor=distance_sensor_enabled)
 
     ms = head_tracking.MicroServo(TILT_SERVO_PIN, state)
     kondo = Kondo()
@@ -390,16 +452,22 @@ async def main():
     state["tracking_active"] = False
     rotate_head_event.clear()
 
-    await asyncio.gather(
-        distance_sensor.distance_task(state, TRIG_PIN, ECHO_PIN),
+    tasks = [
         idle_manager_task(mc, ms),
-        detect_logic(mc, ms),
-    )
+        detect_logic(mc, ms, face_mode=face_mode),
+    ]
+    if distance_sensor_enabled:
+        tasks.append(distance_sensor.distance_task(state, TRIG_PIN, ECHO_PIN))
+    await asyncio.gather(*tasks)
 
 
 if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description="Kondo person/face tracking")
+    parser.add_argument("--face", action="store_true", help="Use the dedicated face detection model for close-up tracking")
+    parser.add_argument("--no-distance-sensor", action="store_true", help="Disable ultrasonic sensing and autonomous body search movements")
+    args = parser.parse_args()
     try:
-        asyncio.run(main())
+        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor))
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:

@@ -13,7 +13,7 @@ def ensure_pigpiod(start_timeout=2.0):
     """Deprecated on CM5 architecture. Left intact so legacy scripts do not crash."""
     return True
 
-def setup_gpio():
+def setup_gpio(enable_distance_sensor=True):
     """Initializes standard Raspberry Pi GPIO pins using modern gpiozero."""
     global _status_led
     
@@ -22,7 +22,8 @@ def setup_gpio():
         _status_led = LED(LED_PIN, initial_value=True)
     
     # Initialize Distance Sensor from module
-    distance_sensor.init_sensor(TRIG_PIN, ECHO_PIN)
+    if enable_distance_sensor:
+        distance_sensor.init_sensor(TRIG_PIN, ECHO_PIN)
 
 def cleanup_gpio(ms=None):
     """Safely shuts down servos and cleans up GPIO pins."""

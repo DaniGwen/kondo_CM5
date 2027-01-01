@@ -102,7 +102,8 @@ class VisionBridge:
                 if not ret or frame is None:
                     print("[CAMERA] Frame read failed.", flush=True)
                     break
-                frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                # OpenCV delivers BGR. Keep that format here; the model input
+                # conversion below is the only BGR -> RGB conversion.
                 if first:
                     print(f"[CAMERA] First frame: {frame.shape}", flush=True)
                     first = False
@@ -115,9 +116,18 @@ class VisionBridge:
         if frame is None:
             return []
 
+        frame_h, frame_w = frame.shape[:2]
         rgb_frame = cv2.cvtColor(frame, cv2.COLOR_BGR2RGB)
-        resized_frame = cv2.resize(rgb_frame, (self.input_width, self.input_height))
-        input_data = np.expand_dims(resized_frame, axis=0)
+
+        # Match the Coral detector's aspect-preserving input preparation.
+        # Pad the unused area rather than stretching a 4:3 image to a square.
+        scale = min(self.input_width / frame_w, self.input_height / frame_h)
+        resized_w = max(1, min(self.input_width, int(frame_w * scale)))
+        resized_h = max(1, min(self.input_height, int(frame_h * scale)))
+        resized_frame = cv2.resize(rgb_frame, (resized_w, resized_h))
+        padded = np.zeros((self.input_height, self.input_width, 3), dtype=np.uint8)
+        padded[:resized_h, :resized_w] = resized_frame
+        input_data = np.expand_dims(padded, axis=0)
 
         # Accommodate models expecting INT8/UINT8 vs FLOAT32
         if self.input_details["dtype"] == np.uint8:
@@ -134,21 +144,25 @@ class VisionBridge:
         count = int(self.interpreter.get_tensor(self.output_details[3]["index"])[0])
 
         objects = []
-        frame_h, frame_w = frame.shape[:2]
+        scale_x = resized_w / frame_w
+        scale_y = resized_h / frame_h
 
-        for i in range(count):
+        for i in range(min(count, len(boxes), len(classes), len(scores))):
             score = float(scores[i])
             if score >= threshold:
                 ymin, xmin, ymax, xmax = boxes[i]
-                
-                # Convert normalized coordinates [0, 1] to pixel dimensions
-                x = int(max(0, xmin * frame_w))
-                y = int(max(0, ymin * frame_h))
-                w = int(min(frame_w - x, (xmax - xmin) * frame_w))
-                h = int(min(frame_h - y, (ymax - ymin) * frame_h))
+
+                # Map the model's normalized coordinates back through the
+                # resize, excluding any boxes entirely in the padded area.
+                x1 = int(np.clip(xmin * self.input_width / scale_x, 0, frame_w))
+                y1 = int(np.clip(ymin * self.input_height / scale_y, 0, frame_h))
+                x2 = int(np.clip(xmax * self.input_width / scale_x, 0, frame_w))
+                y2 = int(np.clip(ymax * self.input_height / scale_y, 0, frame_h))
+                if x2 <= x1 or y2 <= y1:
+                    continue
 
                 objects.append(ObjectDetection(
-                    bbox=(x, y, w, h),
+                    bbox=(x1, y1, x2 - x1, y2 - y1),
                     label_id=int(classes[i]),
                     score=score
                 ))

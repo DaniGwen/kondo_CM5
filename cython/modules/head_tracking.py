@@ -54,6 +54,7 @@ class MicroServo:
         self.gpio = gpio
         self.state = state_ref
         self.servo = Servo(gpio, min_pulse_width=0.0005, max_pulse_width=0.0025)
+        self._last_commanded_us = None
         self.set_us(TILT_CENTER)
         
         # Give it a moment to reach center on boot, then instantly detach to prevent jitter
@@ -62,13 +63,14 @@ class MicroServo:
 
     def set_us(self, us):
         us = max(500, min(2500, int(us)))
-        prev = self.state.get("current_tilt", us)
         self.state["current_tilt"] = us
         # Skip re-driving the servo for tiny changes — eliminates jitter
-        if abs(us - prev) < 5:
+        # Compare with the last actual command so small steps accumulate.
+        if self._last_commanded_us is not None and abs(us - self._last_commanded_us) < 5:
             return
         mapped_value = (us - 1500) / 1000.0
         self.servo.value = mapped_value
+        self._last_commanded_us = us
 
     def sweep_to(self, target_us, step=SWEEP_STEP, delay=SWEEP_DELAY):
         current = self.state.get("current_tilt", TILT_CENTER)
@@ -190,20 +192,21 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     state["last_face_seen"] = time.time()
     
     now = time.time()
-    if now - state.get("last_track_time", 0) < 0.03:
+    if now - state.get("last_track_time", 0) < state.get("tracking_interval", 0.03):
         return False  
     state["last_track_time"] = now
 
     if hasattr(face, "bbox") and face.bbox:
+        vertical_anchor = state.get("tracking_vertical_anchor", 0.5)
         # Check if bbox is the new OpenCV tuple (x, y, w, h) or legacy object
         if isinstance(face.bbox, tuple):
             x, y, w, h = face.bbox
             abs_cx = x + (w / 2.0)
-            abs_cy = y + (h / 2.0)
+            abs_cy = y + h * vertical_anchor
         else:
             box = face.bbox
             abs_cx = box.xmin + (box.xmax - box.xmin) / 2
-            abs_cy = box.ymin + (box.ymax - box.ymin) / 2
+            abs_cy = box.ymin + (box.ymax - box.ymin) * vertical_anchor
     else:
         return False
 
@@ -214,11 +217,12 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     error_y = 0.5 - cy
 
     # RESTORED: The direction multiplier is critical to stop reverse-drifting
-    pan_change = (error_x * TRACKING_GAIN_PAN) * TRACKING_DIRECTION
+    pan_change = (error_x * state.get("tracking_gain_pan", TRACKING_GAIN_PAN)) * TRACKING_DIRECTION
     tilt_change = -1 * (error_y * (TRACKING_GAIN_TILT / 2))
 
     # Smooth clamping
-    pan_change = max(-MAX_PAN_STEP, min(MAX_PAN_STEP, pan_change))
+    max_pan_step = state.get("tracking_max_pan_step", MAX_PAN_STEP)
+    pan_change = max(-max_pan_step, min(max_pan_step, pan_change))
 
     moved = False
 
@@ -233,9 +237,12 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
             if DEBUG_TRACKING:
                 print(f"[TRACK] NormX: {cx:.2f} | NormY: {cy:.2f} | Err: {error_x:.2f} | Pan: {current_pan:.1f} -> {new_pan:.1f}")
 
-            state["current_pan"] = new_pan
-            kondo.set_angle(SERVO_ID_HEAD_PAN, new_pan, PAN_SPEED_FAST)
-            moved = True
+            result = kondo.set_angle(SERVO_ID_HEAD_PAN, new_pan, PAN_SPEED_FAST)
+            if result is not None and result < 0:
+                print(f"[TRACK] Pan command failed: {result}")
+            else:
+                state["current_pan"] = new_pan
+                moved = True
 
     # Tilt Update & Anti-Jitter
     if abs(error_y) > TRACKING_DEADZONE:

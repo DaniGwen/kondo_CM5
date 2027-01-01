@@ -573,8 +573,9 @@ async def handle_persistent_search(idle_time, state, mc, ms):
         return True
 
     elif stage == 1 and stage_time > 1.5:
+        posture_note = " (Engaging posture assist)" if state.get("distance_sensor_enabled", True) else ""
         print(
-            f"{COLOR_YELLOW}??? Searching DOWN (Engaging posture assist)... ???{COLOR_RESET}"
+            f"{COLOR_YELLOW}??? Searching DOWN{posture_note}... ???{COLOR_RESET}"
         )
         mc.kondo.set_angle(
             head_tracking.SERVO_ID_HEAD_PAN, 0, head_tracking.PAN_SPEED_NORMAL
