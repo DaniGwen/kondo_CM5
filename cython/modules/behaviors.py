@@ -310,14 +310,15 @@ async def handle_handshake(dist, state, mc):
     return False
 
 
-async def handle_lost_face_turn(idle_time, state, mc):
+async def handle_lost_face_turn(idle_time, state, mc, pan=None):
     """Priority 5.5: Turns the body if the face disappears off the edge of the screen."""
-    if mc.locked() or state.get("is_sitting", False):
+    if mc.locked() or state.get("is_sitting", False) or state.get("tracking_active", False):
         return False
 
     # INCREASED TIMEOUT: Wait 2.5s before panic-turning the body
     if idle_time > 2.5 and not state.get("lost_turn_done", False):
-        pan = state.get("current_pan", 0)
+        if pan is None:
+            pan = state.get("current_pan", 0)
         state["lost_turn_done"] = True
 
         if pan >= 30.0:
@@ -542,7 +543,7 @@ async def handle_persistent_search(idle_time, state, mc, ms):
     """Priority 5.6: A persistent Up/Down then Left/Right search for a lost target."""
 
     # If we already finished searching, or the robot is busy/sitting, do nothing.
-    if state.get("search_done", False) or state.get("is_sitting", False) or mc.locked():
+    if state.get("tracking_active", False) or state.get("search_done", False) or state.get("is_sitting", False) or mc.locked():
         return False
 
     if idle_time < 4.0:
@@ -565,6 +566,7 @@ async def handle_persistent_search(idle_time, state, mc, ms):
         mc.kondo.set_angle(
             head_tracking.SERVO_ID_HEAD_PAN, 0, head_tracking.PAN_SPEED_NORMAL
         )
+        state["current_pan"] = 0.0
         ms.sweep_to(head_tracking.TILT_UP)
         state["search_stage"] = 1
         state["search_stage_start"] = time.time()
@@ -577,6 +579,7 @@ async def handle_persistent_search(idle_time, state, mc, ms):
         mc.kondo.set_angle(
             head_tracking.SERVO_ID_HEAD_PAN, 0, head_tracking.PAN_SPEED_NORMAL
         )
+        state["current_pan"] = 0.0
 
         # Pushing the tilt down automatically triggers handle_dynamic_lean!
         ms.sweep_to(head_tracking.TILT_DOWN)
@@ -588,16 +591,16 @@ async def handle_persistent_search(idle_time, state, mc, ms):
     elif stage == 2 and stage_time > 2.5:  
         print(f"{COLOR_YELLOW}??? Searching LEFT... ???{COLOR_RESET}")
         ms.center()  
-        mc.kondo.set_angle(head_tracking.SERVO_ID_HEAD_PAN, 45, head_tracking.PAN_SPEED_NORMAL)
-        state["current_pan"] = 45.0  # <--- MUST SYNC STATE
+        mc.kondo.set_angle(head_tracking.SERVO_ID_HEAD_PAN, head_tracking.PAN_LIMIT_LEFT, head_tracking.PAN_SPEED_NORMAL)
+        state["current_pan"] = float(head_tracking.PAN_LIMIT_LEFT)
         state["search_stage"] = 3
         state["search_stage_start"] = time.time()
         return True
 
     elif stage == 3 and stage_time > 1.5:
         print(f"{COLOR_YELLOW}??? Searching RIGHT... ???{COLOR_RESET}")
-        mc.kondo.set_angle(head_tracking.SERVO_ID_HEAD_PAN, -45, head_tracking.PAN_SPEED_NORMAL)
-        state["current_pan"] = -45.0 # <--- MUST SYNC STATE
+        mc.kondo.set_angle(head_tracking.SERVO_ID_HEAD_PAN, head_tracking.PAN_LIMIT_RIGHT, head_tracking.PAN_SPEED_NORMAL)
+        state["current_pan"] = float(head_tracking.PAN_LIMIT_RIGHT)
         state["search_stage"] = 4
         state["search_stage_start"] = time.time()
         return True

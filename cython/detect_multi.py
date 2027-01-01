@@ -21,6 +21,12 @@ from modules import system_utils
 # --- Global State ---
 rotate_head_event = asyncio.Event()
 
+# A missed detection is not necessarily a lost person. Count only valid
+# camera frames and wait before allowing any automatic search movement.
+TARGET_LOSS_GRACE_SECONDS = 5.0
+TARGET_LOSS_MIN_FRAMES = 3
+TURN_SETTLE_SECONDS = 3.0
+
 # Shared State
 state = {
     "last_face_seen_time": time.time(),
@@ -32,9 +38,39 @@ state = {
     "current_pan": head_tracking.PAN_CENTER,
     "current_tilt": head_tracking.TILT_CENTER,
     "return_steps_pending": 0,
+    "tracking_active": False,
     # STRICT FILTER: The robot will only track humans.
     "target_priorities": ["person"],
 }
+
+
+class TargetLoss:
+    """Debounce missing detections without using the program startup time."""
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.since = None
+        self.missed_frames = 0
+
+    def observe_miss(self, now):
+        if self.since is None:
+            self.since = now
+        self.missed_frames += 1
+        elapsed = now - self.since
+        confirmed = (
+            elapsed >= TARGET_LOSS_GRACE_SECONDS
+            and self.missed_frames >= TARGET_LOSS_MIN_FRAMES
+        )
+        return elapsed, confirmed
+
+
+def reset_search():
+    state["search_stage"] = 0
+    state["search_stage_start"] = None
+    state["search_done"] = False
+    state["lost_turn_done"] = False
 
 
 def load_labels(file_path):
@@ -66,6 +102,12 @@ async def idle_manager_task(mc, ms):
 
     while True:
         await rotate_head_event.wait()
+        if state["tracking_active"]:
+            rotate_head_event.clear()
+            continue
+        if mc.locked():
+            await asyncio.sleep(0.1)
+            continue
         idle_time = time.time() - state["last_face_seen_time"]
 
         if idle_time > SIT_DOWN_THRESHOLD and not state["is_sitting"]:
@@ -78,6 +120,9 @@ async def idle_manager_task(mc, ms):
                 )
                 state["needs_home_reset"] = False
 
+            if not rotate_head_event.is_set() or state["tracking_active"]:
+                continue
+
             state["is_sitting"] = True
             state["is_walking_fwd"] = False
             state["is_walking_back"] = False
@@ -87,10 +132,16 @@ async def idle_manager_task(mc, ms):
             head.move_pan(0)
             await asyncio.sleep(0.5)
 
+            if not rotate_head_event.is_set() or state["tracking_active"]:
+                state["is_sitting"] = False
+                continue
+
             print("Executing Sit Down motion...")
             await mc.run(
                 MOTION_SIT_DOWN_ID, state=state, sleep_time=4.0, continuous=True
             )
+            if not rotate_head_event.is_set() or state["tracking_active"]:
+                continue
             print(f"Disabling Torque (Motion {MOTION_TORQUE_OFF_ID})...")
             await mc.run(MOTION_TORQUE_OFF_ID, state=state, sleep_time=3.0)
 
@@ -109,7 +160,11 @@ async def detect_logic(mc, ms):
         f"{COLOR_MAGENTA}Multi-Object Vision System Ready. (Tracking Debug: ON){COLOR_RESET}"
     )
 
-    target_lost_time = None
+    target_loss = TargetLoss()
+    last_target_pan = None
+    search_not_before = 0.0
+    first_frame = True
+    blink_task = None
     try:
         print(
             f"{COLOR_YELLOW}[INIT] Centering head and resetting state...{COLOR_RESET}"
@@ -125,6 +180,8 @@ async def detect_logic(mc, ms):
             pass
 
         await asyncio.sleep(1.0)
+        rotate_head_event.clear()
+        reset_search()
 
         while True:
             # ---------- CAMERA READ ----------
@@ -135,12 +192,26 @@ async def detect_logic(mc, ms):
                 frame_height, frame_width = frame.shape[:2] if hasattr(frame, "shape") else frame.size[::-1]
            except StopIteration:
                 print(f"{COLOR_RED}[WARNING] Camera stream ended! Reconnecting...{COLOR_RESET}")
+                rotate_head_event.clear()
+                target_loss.reset()
+                reset_search()
+                state["tracking_active"] = False
+                last_target_pan = None
+                search_not_before = 0.0
+                first_frame = True
                 await asyncio.sleep(1.0)
                 # Reinitialize the generator to force OpenCV to reconnect to the hardware
                 frames = detector.get_frames(size=CAMERA_RESOLUTION)
                 continue
            except Exception as e:
                 print(f"{COLOR_RED}[ERROR] Camera feed dropped! Reconnecting...{COLOR_RESET}")
+                rotate_head_event.clear()
+                target_loss.reset()
+                reset_search()
+                state["tracking_active"] = False
+                last_target_pan = None
+                search_not_before = 0.0
+                first_frame = True
                 await asyncio.sleep(1.0)
                 frames = detector.get_frames(size=CAMERA_RESOLUTION)
                 continue
@@ -148,6 +219,11 @@ async def detect_logic(mc, ms):
             # ---------- EVERYTHING ELSE ----------
            try:
                 all_objects = detector.get_objects(frame, threshold=0.15)
+                if first_frame:
+                    # Do not count torque/home/model/camera startup as target loss.
+                    state["last_face_seen_time"] = time.time()
+                    state["last_target_seen_time"] = state["last_face_seen_time"]
+                    first_frame = False
                 dist = state["distance_cm"]
                 rcb4_sensor_reader.update_foot_sensors(mc, state)
 
@@ -155,18 +231,28 @@ async def detect_logic(mc, ms):
                 tracking_target_name = ""
 
                 for priority_label in state["target_priorities"]:
+                    candidates = []
                     for obj in all_objects:
                         obj_id = getattr(obj, 'id', None)
-                        detected_name = label_map.get(obj_id, getattr(obj, 'label', '')).lower()
+                        detected_name = str(label_map.get(obj_id, getattr(obj, 'label', ''))).lower()
                         if detected_name == priority_label.lower():
-                            tracking_target = obj
-                            tracking_target_name = detected_name
-                            break
-                    if tracking_target:
+                            candidates.append(obj)
+                    if candidates:
+                        tracking_target = max(candidates, key=lambda obj: getattr(obj, 'score', 0.0))
+                        tracking_target_name = priority_label.lower()
                         break
 
                 if tracking_target:
+                    if not state["tracking_active"]:
+                        print(f"{COLOR_MAGENTA}!!! TARGET ACQUIRED [{tracking_target_name}] - TRACKING (score: {getattr(tracking_target, 'score', 0.0):.2f}) !!!{COLOR_RESET}")
+                    # Cancel every search immediately, before any other behavior awaits.
+                    rotate_head_event.clear()
+                    target_loss.reset()
+                    reset_search()
+                    search_not_before = 0.0
+                    state["tracking_active"] = True
                     state["last_target_seen_time"] = time.time()
+                    state["last_face_seen_time"] = state["last_target_seen_time"]
                     vision.draw_objects(frame, [tracking_target], labels=label_map)
                 else:
                     vision.draw_objects(frame, all_objects, labels=label_map)
@@ -176,65 +262,53 @@ async def detect_logic(mc, ms):
                 )
 
                 if tracking_target:
-                    target_lost_time = None
-                    state["lost_turn_done"] = False
-                    state["last_target_seen_time"] = time.time()
-
-                    if state.get("search_stage", 0) > 0:
-                        state["search_stage"] = 0
-                        state["search_stage_start"] = None
-                        state["search_done"] = False
-
                     if not obstacle_active:
                         if await behaviors.handle_wake_up(state, mc, ms, rotate_head_event):
                             continue
-
-                        if rotate_head_event.is_set():
-                            print(f"{COLOR_MAGENTA}!!! TARGET ACQUIRED [{tracking_target_name}] - TRACKING !!!{COLOR_RESET}")
-                            rotate_head_event.clear()
-
-                        state["last_face_seen_time"] = time.time()
 
                     is_investigating = (getattr(mc, 'current_motion', None) == MOTION_CROUCH_ID)
                     if not mc.locked() or is_investigating:
                         head_tracking.track_face(
                             mc.kondo, ms, tracking_target, frame_width, frame_height, state
                         )
+                    last_target_pan = state["current_pan"]
 
                 else:
-                    if target_lost_time is None:
-                        target_lost_time = time.time()
-
-                    idle_time = time.time() - max(
-                        state.get("last_face_seen_time", 0),
-                        state.get("last_target_seen_time", 0)
-                    )
-
-                    if not obstacle_active:
-                        if await behaviors.handle_lost_face_turn(idle_time, state, mc):
-                            continue
-
-                    if not obstacle_active and not state["is_sitting"]:
-                        is_searching = await behaviors.handle_persistent_search(
-                            idle_time, state, mc, ms
-                        )
+                    idle_time, lost = target_loss.observe_miss(time.monotonic())
+                    if not lost:
+                        # Hold the last tracked pose during short detection gaps.
+                        rotate_head_event.clear()
                     else:
-                        is_searching = False
+                        if state["tracking_active"]:
+                            print(f"{COLOR_YELLOW}[VISION] Target lost for {idle_time:.1f}s ({target_loss.missed_frames} frames).{COLOR_RESET}")
+                        state["tracking_active"] = False
 
-                    if time.time() - target_lost_time > 4.0:
-                        if is_searching:
+                        if obstacle_active or 2.0 < dist < DISTANCE_THRESHOLD:
                             rotate_head_event.clear()
-                        elif (not obstacle_active
-                            and not rotate_head_event.is_set()
-                            and not mc.locked()
-                            and idle_time > 4.0):
-                            print(f"{COLOR_MAGENTA}Area clear. Resuming environment check.{COLOR_RESET}")
-                            rotate_head_event.set()
-
-                        if 2.0 < dist < DISTANCE_THRESHOLD:
+                            if (
+                                2.0 < dist < DISTANCE_THRESHOLD
+                                and not state["is_sitting"]
+                                and (blink_task is None or blink_task.done())
+                            ):
+                                blink_task = asyncio.create_task(system_utils.blink_led(0.5))
+                        elif state["is_sitting"] or state["search_done"]:
+                            if not mc.locked() and not rotate_head_event.is_set():
+                                print(f"{COLOR_MAGENTA}Area clear. Resuming environment check.{COLOR_RESET}")
+                                rotate_head_event.set()
+                        else:
+                            # The persistent search owns the head until it finishes.
+                            # Never quick-turn based on a pan angle from an idle scan.
                             rotate_head_event.clear()
-                            if not state["is_sitting"]:
-                                asyncio.create_task(system_utils.blink_led(0.5))
+                            if not mc.locked() and time.monotonic() >= search_not_before:
+                                turned = False
+                                if last_target_pan is not None and state["search_stage"] == 0:
+                                    turned = await behaviors.handle_lost_face_turn(
+                                        idle_time, state, mc, pan=last_target_pan
+                                    )
+                                if turned:
+                                    search_not_before = time.monotonic() + TURN_SETTLE_SECONDS
+                                else:
+                                    await behaviors.handle_persistent_search(idle_time, state, mc, ms)
 
                 await manual_servo_controller.handle_dynamic_lean(state, mc)
 
@@ -261,7 +335,7 @@ async def main():
     ms = head_tracking.MicroServo(TILT_SERVO_PIN, state)
     kondo = Kondo()
     if kondo.init() < 0:
-        print(f"{COLOR_YELLOW}Warning: Kondo Init failed.{COLOR_RESET}")
+        raise RuntimeError("Kondo initialization failed; refusing to execute motions.")
 
     mc = MotionController(kondo, MOTION_DEFAULT_TIMEOUT)
 
@@ -278,7 +352,9 @@ async def main():
     state["current_pan"] = 0
     state["current_tilt"] = head_tracking.TILT_CENTER
     state["is_sitting"] = False
-    rotate_head_event.set()
+    state["last_face_seen_time"] = time.time()
+    state["tracking_active"] = False
+    rotate_head_event.clear()
 
     await asyncio.gather(
         distance_sensor.distance_task(state, TRIG_PIN, ECHO_PIN),

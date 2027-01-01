@@ -228,12 +228,14 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
         new_pan = current_pan + pan_change
         new_pan = max(PAN_LIMIT_RIGHT, min(PAN_LIMIT_LEFT, new_pan))
 
-        if DEBUG_TRACKING:
-            print(f"[TRACK] NormX: {cx:.2f} | Err: {error_x:.2f} | Pan: {current_pan:.1f} -> {new_pan:.1f}")
+        # A saturated pan angle does not need another identical USB command.
+        if abs(new_pan - current_pan) >= 0.1:
+            if DEBUG_TRACKING:
+                print(f"[TRACK] NormX: {cx:.2f} | NormY: {cy:.2f} | Err: {error_x:.2f} | Pan: {current_pan:.1f} -> {new_pan:.1f}")
 
-        state["current_pan"] = new_pan
-        kondo.set_angle(SERVO_ID_HEAD_PAN, new_pan, PAN_SPEED_FAST)
-        moved = True
+            state["current_pan"] = new_pan
+            kondo.set_angle(SERVO_ID_HEAD_PAN, new_pan, PAN_SPEED_FAST)
+            moved = True
 
     # Tilt Update & Anti-Jitter
     if abs(error_y) > TRACKING_DEADZONE:
