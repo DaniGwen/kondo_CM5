@@ -52,6 +52,8 @@ state = {
     "tracking_gain_pan": 15.0,
     "tracking_max_pan_step": 4.0,
     "tracking_vertical_anchor": 0.35,
+    "pan_feedback_enabled": True,
+    "tracking_direction": head_tracking.TRACKING_DIRECTION,
     "distance_sensor_enabled": True,
     # STRICT FILTER: The robot will only track humans.
     "target_priorities": ["person"],
@@ -89,20 +91,47 @@ class CandidateLock:
     def reset(self):
         self.center = None
         self.matches = 0
+        self.locked_center = None
+
+    @staticmethod
+    def normalized_center(candidate, width, height):
+        x, y, w, h = candidate.bbox
+        return ((x + w / 2) / width, (y + h / 2) / height)
+
+    @staticmethod
+    def separation(a, b):
+        return max(abs(x - y) for x, y in zip(a, b))
+
+    def choose(self, candidates, width, height, tracking, keep_score):
+        if not candidates:
+            return None
+        if not tracking or self.locked_center is None:
+            return max(candidates, key=lambda obj: obj.score)
+
+        # Keep the existing person instead of jumping to a stronger detection
+        # on the opposite side of the image.
+        nearby = [obj for obj in candidates if obj.score >= keep_score and
+                  self.separation(self.normalized_center(obj, width, height), self.locked_center) <= 0.20]
+        if not nearby:
+            return None
+        return min(nearby, key=lambda obj: (self.separation(self.normalized_center(obj, width, height), self.locked_center), -obj.score))
 
     def accept(self, candidate, width, height, tracking, acquire_score, keep_score):
         minimum = keep_score if tracking else acquire_score
         if candidate is None or candidate.score < minimum:
-            self.reset()
+            self.center = None
+            self.matches = 0
             return False
-        x, y, w, h = candidate.bbox
-        center = ((x + w / 2) / width, (y + h / 2) / height)
-        if self.center is None or max(abs(a - b) for a, b in zip(center, self.center)) > 0.20:
+        center = self.normalized_center(candidate, width, height)
+        if self.center is None or self.separation(center, self.center) > 0.20:
             self.matches = 1
         else:
             self.matches += 1
         self.center = center
-        return self.matches >= (2 if tracking else 3)
+        accepted = self.matches >= (2 if tracking else 3)
+        if accepted:
+            self.locked_center = center
+        return accepted
 
 
 def reset_search():
@@ -244,6 +273,7 @@ async def detect_logic(mc, ms, face_mode=False):
                 rotate_head_event.clear()
                 target_loss.reset()
                 candidate_lock.reset()
+                head_tracking.reset_pan_feedback(state)
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -260,6 +290,7 @@ async def detect_logic(mc, ms, face_mode=False):
                 rotate_head_event.clear()
                 target_loss.reset()
                 candidate_lock.reset()
+                head_tracking.reset_pan_feedback(state)
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -291,12 +322,12 @@ async def detect_logic(mc, ms, face_mode=False):
                     first_frame = False
                 frame_count += 1
 
-                tracking_target = None
+                candidates = []
                 tracking_target_name = ""
 
                 if face_mode:
                     if all_objects:
-                        tracking_target = max(all_objects, key=lambda obj: obj.score)
+                        candidates = list(all_objects)
                         tracking_target_name = "face"
                 else:
                     for priority_label in state["target_priorities"]:
@@ -307,13 +338,16 @@ async def detect_logic(mc, ms, face_mode=False):
                             if detected_name == priority_label.lower():
                                 candidates.append(obj)
                         if candidates:
-                            tracking_target = max(candidates, key=lambda obj: getattr(obj, 'score', 0.0))
                             tracking_target_name = priority_label.lower()
                             break
 
-                best_candidate = tracking_target
+                best_candidate = max(candidates, key=lambda obj: obj.score) if candidates else None
+                tracking_target = candidate_lock.choose(
+                    candidates, frame_width, frame_height,
+                    state["tracking_active"], keep_score
+                )
                 if not candidate_lock.accept(
-                    best_candidate, frame_width, frame_height,
+                    tracking_target, frame_width, frame_height,
                     state["tracking_active"], acquire_score, keep_score
                 ):
                     tracking_target = None
@@ -334,6 +368,7 @@ async def detect_logic(mc, ms, face_mode=False):
 
                 if tracking_target:
                     if not state["tracking_active"]:
+                        head_tracking.reset_pan_feedback(state)
                         print(f"{COLOR_MAGENTA}!!! TARGET ACQUIRED [{tracking_target_name}] - TRACKING (score: {getattr(tracking_target, 'score', 0.0):.2f}) !!!{COLOR_RESET}")
                     # Cancel every search immediately, before any other behavior awaits.
                     rotate_head_event.clear()
@@ -373,6 +408,8 @@ async def detect_logic(mc, ms, face_mode=False):
                     else:
                         if state["tracking_active"]:
                             print(f"{COLOR_YELLOW}[VISION] Target lost for {idle_time:.1f}s ({target_loss.missed_frames} frames).{COLOR_RESET}")
+                            candidate_lock.reset()
+                            head_tracking.reset_pan_feedback(state)
                         state["tracking_active"] = False
 
                         if obstacle_active or 2.0 < dist < DISTANCE_THRESHOLD:
@@ -420,12 +457,14 @@ async def detect_logic(mc, ms, face_mode=False):
             frames.close()
 
 
-async def main(face_mode=False, distance_sensor_enabled=True):
+async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False):
     print(
         f"{COLOR_MAGENTA}--- Robot Control System Init (Multi-Target Mode) ---{COLOR_RESET}"
     )
 
     state["distance_sensor_enabled"] = distance_sensor_enabled
+    state["tracking_direction"] = -head_tracking.TRACKING_DIRECTION if reverse_pan else head_tracking.TRACKING_DIRECTION
+    print(f"[TRACK] Pan direction: {state['tracking_direction']:+.1f}", flush=True)
     system_utils.setup_gpio(enable_distance_sensor=distance_sensor_enabled)
 
     ms = head_tracking.MicroServo(TILT_SERVO_PIN, state)
@@ -465,9 +504,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Kondo person/face tracking")
     parser.add_argument("--face", action="store_true", help="Use the dedicated face detection model for close-up tracking")
     parser.add_argument("--no-distance-sensor", action="store_true", help="Disable ultrasonic sensing and autonomous body search movements")
+    parser.add_argument("--reverse-pan", action="store_true", help="Invert horizontal tracking correction for reversed camera/servo orientation")
     args = parser.parse_args()
     try:
-        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor))
+        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan))
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:

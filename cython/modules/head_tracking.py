@@ -184,6 +184,51 @@ class HeadBehavior:
 
 
 # --- Tracking Logic ---
+def reset_pan_feedback(state):
+    state.pop("pan_pending", None)
+    state.pop("pan_blocked_x", None)
+
+
+def pan_feedback_ready(state, cx, now):
+    """Prevent successive position commands without a visual response."""
+    if not state.get("pan_feedback_enabled", False):
+        return True
+
+    blocked_x = state.get("pan_blocked_x")
+    if blocked_x is not None:
+        # A substantial change in the tracked target permits a new correction.
+        if abs(cx - blocked_x) < 0.12:
+            return False
+        reset_pan_feedback(state)
+
+    pending = state.get("pan_pending")
+    if pending is None:
+        return True
+
+    previous_x, sent_at = pending
+    elapsed = now - sent_at
+    if elapsed < 0.40:
+        return False
+
+    improvement = abs(0.5 - previous_x) - abs(0.5 - cx)
+    if improvement >= 0.012:
+        state.pop("pan_pending", None)
+        return True
+
+    # Give the physical servo and camera pipeline time to settle. If the
+    # observed target does not move toward the center, stop accumulating pan.
+    if elapsed < 1.20:
+        return False
+
+    state.pop("pan_pending", None)
+    state["pan_blocked_x"] = cx
+    if improvement < -0.012:
+        print(f"[PAN CHECK] Target moved away from center ({previous_x:.2f} -> {cx:.2f}). Holding pan; check --reverse-pan.")
+    else:
+        print(f"[PAN CHECK] No useful visual response ({previous_x:.2f} -> {cx:.2f}). Holding pan.")
+    return False
+
+
 def track_face(kondo, ms, face, frame_width, frame_height, state):
     if state.get("skip_frames", 0) > 0:
         state["skip_frames"] -= 1
@@ -217,7 +262,7 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     error_y = 0.5 - cy
 
     # RESTORED: The direction multiplier is critical to stop reverse-drifting
-    pan_change = (error_x * state.get("tracking_gain_pan", TRACKING_GAIN_PAN)) * TRACKING_DIRECTION
+    pan_change = (error_x * state.get("tracking_gain_pan", TRACKING_GAIN_PAN)) * state.get("tracking_direction", TRACKING_DIRECTION)
     tilt_change = -1 * (error_y * (TRACKING_GAIN_TILT / 2))
 
     # Smooth clamping
@@ -227,7 +272,11 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     moved = False
 
     # Pan Update
-    if abs(error_x) > TRACKING_DEADZONE:
+    if abs(error_x) <= TRACKING_DEADZONE:
+        if state.get("pan_pending") is not None:
+            print(f"[PAN CHECK] Target centered (NormX: {cx:.2f}). Holding position.")
+        reset_pan_feedback(state)
+    elif pan_feedback_ready(state, cx, now):
         current_pan = state["current_pan"]
         new_pan = current_pan + pan_change
         new_pan = max(PAN_LIMIT_RIGHT, min(PAN_LIMIT_LEFT, new_pan))
@@ -242,6 +291,8 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
                 print(f"[TRACK] Pan command failed: {result}")
             else:
                 state["current_pan"] = new_pan
+                if state.get("pan_feedback_enabled", False):
+                    state["pan_pending"] = (cx, now)
                 moved = True
 
     # Tilt Update & Anti-Jitter
