@@ -78,32 +78,34 @@ class VisionBridge:
         self.input_width = self.input_details["shape"][2]
 
     def get_frames(self, size=(640, 480), camera_index=0):
-        """Camera generator supporting the size parameter."""
+        """Capture one frame at a time through the libcamera V4L2 wrapper."""
         # Force V4L2 backend to prevent GStreamer memory crashes
+        print(f"[CAMERA] Opening V4L2 camera {camera_index}...", flush=True)
         cap = cv2.VideoCapture(camera_index, cv2.CAP_V4L2)
-        
-        if isinstance(size, (tuple, list)) and len(size) == 2:
-            width, height = size
-            cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
-            cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
-            
-        cap.set(cv2.CAP_PROP_FPS, 30)
-        # Restrict buffer to 1 frame so the AI always processes the absolute newest image
-        cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-
         try:
+            if not cap.isOpened():
+                print("[CAMERA] Failed to open camera.", flush=True)
+                return
+
+            if isinstance(size, (tuple, list)) and len(size) == 2:
+                width, height = size
+                cap.set(cv2.CAP_PROP_FRAME_WIDTH, int(width))
+                cap.set(cv2.CAP_PROP_FRAME_HEIGHT, int(height))
+
+            # Let libcamera negotiate its own buffer count and frame rate.
+            # Forcing a single buffer and issuing repeated grabs can stall
+            # capture with some V4L2 compatibility-layer configurations.
+            print("[CAMERA] Waiting for first frame (single read, default buffers)...", flush=True)
+            first = True
             while cap.isOpened():
-                # FLUSH THE BUFFER: V4L2 secretly queues frames, causing massive visual lag.
-                # Grabbing and discarding 3 frames forces OpenCV to jump to real-time.
-                cap.grab()
-                cap.grab()
-                cap.grab()
-                
-                # Retrieve and decode only the absolute newest frame
-                ret, frame = cap.retrieve()
-                if not ret:
+                ret, frame = cap.read()
+                if not ret or frame is None:
+                    print("[CAMERA] Frame read failed.", flush=True)
                     break
                 frame = cv2.cvtColor(frame, cv2.COLOR_RGB2BGR)
+                if first:
+                    print(f"[CAMERA] First frame: {frame.shape}", flush=True)
+                    first = False
                 yield frame
         finally:
             cap.release()
@@ -151,4 +153,4 @@ class VisionBridge:
                     score=score
                 ))
 
-        return objects 
+        return objects

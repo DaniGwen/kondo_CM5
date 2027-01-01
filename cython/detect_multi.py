@@ -1,6 +1,7 @@
 import sys
 import asyncio
 import time
+import faulthandler
 
 # Hardware Libraries
 from pykondo import Kondo
@@ -26,6 +27,8 @@ rotate_head_event = asyncio.Event()
 TARGET_LOSS_GRACE_SECONDS = 5.0
 TARGET_LOSS_MIN_FRAMES = 3
 TURN_SETTLE_SECONDS = 3.0
+VISION_STATUS_INTERVAL = 2.0
+VISION_STALL_DIAGNOSTIC_SECONDS = 15.0
 
 # Shared State
 state = {
@@ -165,6 +168,8 @@ async def detect_logic(mc, ms):
     search_not_before = 0.0
     first_frame = True
     blink_task = None
+    last_status_time = None
+    frame_count = 0
     try:
         print(
             f"{COLOR_YELLOW}[INIT] Centering head and resetting state...{COLOR_RESET}"
@@ -182,6 +187,9 @@ async def detect_logic(mc, ms):
         await asyncio.sleep(1.0)
         rotate_head_event.clear()
         reset_search()
+        # If a native camera, inference or FTDI call blocks, print its Python
+        # stack on stderr rather than leaving the console completely silent.
+        faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
 
         while True:
             # ---------- CAMERA READ ----------
@@ -199,7 +207,9 @@ async def detect_logic(mc, ms):
                 last_target_pan = None
                 search_not_before = 0.0
                 first_frame = True
+                last_status_time = None
                 await asyncio.sleep(1.0)
+                faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
                 # Reinitialize the generator to force OpenCV to reconnect to the hardware
                 frames = detector.get_frames(size=CAMERA_RESOLUTION)
                 continue
@@ -212,20 +222,28 @@ async def detect_logic(mc, ms):
                 last_target_pan = None
                 search_not_before = 0.0
                 first_frame = True
+                last_status_time = None
                 await asyncio.sleep(1.0)
+                faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
                 frames = detector.get_frames(size=CAMERA_RESOLUTION)
                 continue
 
             # ---------- EVERYTHING ELSE ----------
            try:
+                if first_frame:
+                    print(f"[VISION] Frame received ({frame_width}x{frame_height}); running first inference...", flush=True)
                 all_objects = detector.get_objects(frame, threshold=0.15)
                 if first_frame:
+                    print(f"[VISION] First inference completed: {len(all_objects)} object(s). Reading RCB-4 sensors...", flush=True)
                     # Do not count torque/home/model/camera startup as target loss.
                     state["last_face_seen_time"] = time.time()
                     state["last_target_seen_time"] = state["last_face_seen_time"]
-                    first_frame = False
                 dist = state["distance_cm"]
                 rcb4_sensor_reader.update_foot_sensors(mc, state)
+                if first_frame:
+                    print("[VISION] First RCB-4 sensor read completed.", flush=True)
+                    first_frame = False
+                frame_count += 1
 
                 tracking_target = None
                 tracking_target_name = ""
@@ -241,6 +259,21 @@ async def detect_logic(mc, ms):
                         tracking_target = max(candidates, key=lambda obj: getattr(obj, 'score', 0.0))
                         tracking_target_name = priority_label.lower()
                         break
+
+                now = time.monotonic()
+                if last_status_time is None or now - last_status_time >= VISION_STATUS_INTERVAL:
+                    target_status = (
+                        f"{tracking_target_name} ({tracking_target.score:.2f})"
+                        if tracking_target else "none"
+                    )
+                    print(
+                        f"[VISION] Frame {frame_count} | Objects: {len(all_objects)} | "
+                        f"Target: {target_status} | Distance: {dist:.1f} cm | "
+                        f"Search stage: {state.get('search_stage', 0)} | Motion busy: {mc.locked()}",
+                        flush=True,
+                    )
+                    last_status_time = now
+                    faulthandler.dump_traceback_later(VISION_STALL_DIAGNOSTIC_SECONDS)
 
                 if tracking_target:
                     if not state["tracking_active"]:
@@ -320,6 +353,7 @@ async def detect_logic(mc, ms):
 
            await asyncio.sleep(0.001)
     finally:
+        faulthandler.cancel_dump_traceback_later()
         print(f"{COLOR_RED}[SHUTDOWN] Releasing Camera Hardware...{COLOR_RESET}")
         if hasattr(frames, "close"):
             frames.close()
