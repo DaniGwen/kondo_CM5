@@ -187,6 +187,43 @@ class HeadBehavior:
 def reset_pan_feedback(state):
     state.pop("pan_pending", None)
     state.pop("pan_blocked_x", None)
+    state.pop("pan_limit", None)
+
+
+def pan_limit_for_target(state, cx):
+    """Return the commanded travel limit only if the target requires more travel."""
+    error = 0.5 - cx
+    if abs(error) <= state.get("tracking_pan_deadzone", TRACKING_DEADZONE):
+        return None
+    correction = error * state.get("tracking_direction", TRACKING_DIRECTION)
+    pan = state.get("current_pan", PAN_CENTER)
+    if correction < 0 and pan <= PAN_LIMIT_RIGHT + 0.1:
+        return PAN_LIMIT_RIGHT
+    if correction > 0 and pan >= PAN_LIMIT_LEFT - 0.1:
+        return PAN_LIMIT_LEFT
+    return None
+
+
+def update_pan_readback(kondo, state):
+    """Optional, rate-limited RCB-4 position diagnostic; never drives the servo."""
+    now = time.monotonic()
+    if now - state.get("last_pan_readback", -float("inf")) < 2.0:
+        return
+    state["last_pan_readback"] = now
+    try:
+        raw = kondo.get_servo_pos(SERVO_ID_HEAD_PAN)
+    except Exception as exc:
+        state["pan_readback"] = None
+        print(f"[PAN READBACK] Unavailable: {exc}", flush=True)
+        return
+    # Match the conversion in src/kondo.cpp and include/kondo.h. The RCB-4
+    # RAM position is diagnostic, not independently verified shaft feedback.
+    if isinstance(raw, (int, float)) and 3585 <= raw <= 11415:
+        state["pan_readback"] = (raw - 7500) / 29.0
+        print(f"[PAN READBACK] Command: {state['current_pan']:+.1f} deg | RCB-4 position: {state['pan_readback']:+.1f} deg (raw {raw})", flush=True)
+    else:
+        state["pan_readback"] = None
+        print(f"[PAN READBACK] Invalid or unavailable position: {raw}", flush=True)
 
 
 def pan_feedback_ready(state, cx, now):
@@ -272,7 +309,8 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     moved = False
 
     # Pan Update
-    if abs(error_x) <= TRACKING_DEADZONE:
+    pan_deadzone = state.get("tracking_pan_deadzone", TRACKING_DEADZONE)
+    if abs(error_x) <= pan_deadzone:
         if state.get("pan_pending") is not None:
             print(f"[PAN CHECK] Target centered (NormX: {cx:.2f}). Holding position.")
         reset_pan_feedback(state)
@@ -286,7 +324,10 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
             if DEBUG_TRACKING:
                 print(f"[TRACK] NormX: {cx:.2f} | NormY: {cy:.2f} | Err: {error_x:.2f} | Pan: {current_pan:.1f} -> {new_pan:.1f}")
 
-            result = kondo.set_angle(SERVO_ID_HEAD_PAN, new_pan, PAN_SPEED_FAST)
+            result = kondo.set_angle(
+                SERVO_ID_HEAD_PAN, new_pan,
+                state.get("tracking_pan_speed", PAN_SPEED_FAST),
+            )
             if result is not None and result < 0:
                 print(f"[TRACK] Pan command failed: {result}")
             else:
@@ -294,6 +335,14 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
                 if state.get("pan_feedback_enabled", False):
                     state["pan_pending"] = (cx, now)
                 moved = True
+
+    limit = pan_limit_for_target(state, cx)
+    if limit is not None:
+        if state.get("pan_limit") != limit:
+            print(f"[PAN LIMIT] Command {limit:+.1f} deg, target X={cx:.2f}. Check head direction or remaining travel.", flush=True)
+        state["pan_limit"] = limit
+    else:
+        state.pop("pan_limit", None)
 
     # Tilt Update & Anti-Jitter
     if abs(error_y) > TRACKING_DEADZONE:

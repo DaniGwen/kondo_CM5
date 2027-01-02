@@ -55,6 +55,10 @@ state = {
     "tracking_interval": 0.15,
     "tracking_gain_pan": 15.0,
     "tracking_max_pan_step": 4.0,
+    # Smaller horizontal deadzone, with the regular scan speed rather than
+    # 0.1 (10% of max speed). Keep the existing tilt tuning unchanged.
+    "tracking_pan_deadzone": 0.04,
+    "tracking_pan_speed": head_tracking.PAN_SPEED_NORMAL,
     "tracking_vertical_anchor": 0.35,
     "pan_feedback_enabled": True,
     "tracking_direction": head_tracking.TRACKING_DIRECTION,
@@ -399,6 +403,8 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                         head_tracking.track_face(
                             mc.kondo, ms, tracking_target, frame_width, frame_height, state
                         )
+                        if state.get("pan_readback_enabled", False) and not mc.locked():
+                            head_tracking.update_pan_readback(mc.kondo, state)
                     last_target_pan = state["current_pan"]
 
                 else:
@@ -447,7 +453,7 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                 if preview is not None and not preview.show(
                     frame, candidates, tracking_target,
                     tracking_target_name or ("face" if face_mode else "person"),
-                    state, motion_busy=mc.locked(), deadzone=head_tracking.TRACKING_DEADZONE
+                    state, motion_busy=mc.locked(), deadzone=state["tracking_pan_deadzone"]
                 ):
                     raise PreviewQuit()
 
@@ -467,12 +473,13 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
             frames.close()
 
 
-async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False, preview=None):
+async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False, preview=None, pan_readback=False):
     print(
         f"{COLOR_MAGENTA}--- Robot Control System Init (Multi-Target Mode) ---{COLOR_RESET}"
     )
 
     state["distance_sensor_enabled"] = distance_sensor_enabled
+    state["pan_readback_enabled"] = pan_readback
     state["tracking_direction"] = -head_tracking.TRACKING_DIRECTION if reverse_pan else head_tracking.TRACKING_DIRECTION
     print(f"[TRACK] Pan direction: {state['tracking_direction']:+.1f}", flush=True)
     system_utils.setup_gpio(enable_distance_sensor=distance_sensor_enabled)
@@ -523,6 +530,7 @@ if __name__ == "__main__":
     parser.add_argument("--no-distance-sensor", action="store_true", help="Disable ultrasonic sensing and autonomous body search movements")
     parser.add_argument("--reverse-pan", action="store_true", help="Invert horizontal tracking correction for reversed camera/servo orientation")
     parser.add_argument("--preview", action="store_true", help="Show a live camera window with target boxes and tracking feedback")
+    parser.add_argument("--pan-readback", action="store_true", help="Read the RCB-4 head position every two seconds while tracking for diagnostics")
     args = parser.parse_args()
     preview = None
     try:
@@ -531,7 +539,7 @@ if __name__ == "__main__":
                 preview = vision.TrackingPreview()
             except RuntimeError as exc:
                 parser.exit(1, f"[PREVIEW] {exc}\n")
-        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan, preview=preview))
+        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan, preview=preview, pan_readback=args.pan_readback))
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:

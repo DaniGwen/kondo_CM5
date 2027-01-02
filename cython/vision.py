@@ -113,12 +113,15 @@ def render_tracking_preview(frame, candidates, target, target_name, state, motio
 
     if motion_busy:
         pan_status, pan_color = "BODY MOTION BUSY", amber
+    elif cx is not None and abs(cx - 0.5) <= deadzone:
+        pan_status, pan_color = "CENTERED", green
+    elif cx is not None and state.get("pan_limit") is not None:
+        limit = state["pan_limit"]
+        pan_status, pan_color = f"PAN LIMIT ({limit:+.0f} deg command)", amber
     elif state.get("pan_blocked_x") is not None:
         pan_status, pan_color = "PAN HOLD (feedback blocked)", red
     elif state.get("pan_pending") is not None:
         pan_status, pan_color = "WAITING FOR PAN FEEDBACK", amber
-    elif cx is not None and abs(cx - 0.5) <= deadzone:
-        pan_status, pan_color = "CENTERED", green
     else:
         pan_status, pan_color = "PAN READY", gray
 
@@ -127,7 +130,10 @@ def render_tracking_preview(frame, candidates, target, target_name, state, motio
     cv2.putText(view, status, (8, 20), font, 0.55, status_color, 1, cv2.LINE_AA)
     cv2.putText(view, pan_status, (8, 41), font, 0.48, pan_color, 1, cv2.LINE_AA)
     x_text = f"X: {cx:.2f}" if cx is not None else "X: --"
-    readout = f"{x_text}  |  Pan: {state.get('current_pan', 0):+.1f} deg  |  Dir: {state.get('tracking_direction', 1):+.0f}"
+    readout = f"{x_text}  |  Cmd: {state.get('current_pan', 0):+.1f} deg  |  Dir: {state.get('tracking_direction', 1):+.0f}"
+    if state.get("pan_readback_enabled", False):
+        reported = state.get("pan_readback")
+        readout += f"  |  RCB: {reported:+.1f}" if reported is not None else "  |  RCB: --"
     cv2.rectangle(view, (0, height - 26), (width, height), (18, 18, 18), -1)
     cv2.putText(view, readout, (8, height - 8), font, 0.44, white, 1, cv2.LINE_AA)
     cv2.putText(view, "Q / Esc: stop", (max(8, width - 125), height - 8), font, 0.42, gray, 1, cv2.LINE_AA)
