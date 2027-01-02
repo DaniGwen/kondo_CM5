@@ -53,24 +53,30 @@ class MicroServo:
     def __init__(self, gpio, state_ref):
         self.gpio = gpio
         self.state = state_ref
-        self.servo = Servo(gpio, min_pulse_width=0.0005, max_pulse_width=0.0025)
+        # Do not let gpiozero briefly drive its default 1500 us midpoint:
+        # the calibrated head tilt range is much narrower.
+        self.servo = Servo(gpio, initial_value=None, min_pulse_width=0.0005, max_pulse_width=0.0025)
         self._last_commanded_us = None
         self.set_us(TILT_CENTER)
         
         # Give it a moment to reach center on boot, then instantly detach to prevent jitter
         time.sleep(0.2)
-        self.servo.detach()
+        self.stop()
 
     def set_us(self, us):
-        us = max(500, min(2500, int(us)))
-        self.state["current_tilt"] = us
+        us = max(500, min(2500, round(us)))
         # Skip re-driving the servo for tiny changes — eliminates jitter
         # Compare with the last actual command so small steps accumulate.
         if self._last_commanded_us is not None and abs(us - self._last_commanded_us) < 5:
-            return
+            self.state["current_tilt"] = us
+            return False
         mapped_value = (us - 1500) / 1000.0
         self.servo.value = mapped_value
         self._last_commanded_us = us
+        self.state["current_tilt"] = us
+        self.state["tilt_command_us"] = us
+        self.state["tilt_pwm_active"] = True
+        return True
 
     def sweep_to(self, target_us, step=SWEEP_STEP, delay=SWEEP_DELAY):
         current = self.state.get("current_tilt", TILT_CENTER)
@@ -88,7 +94,7 @@ class MicroServo:
         time.sleep(0.1)  # Allow physical motor to catch up
         # Only detach if we're not mid-tracking — detach causes a visible twitch
         if not self.state.get("tracking_active", False):
-            self.servo.detach()
+            self.stop()
 
     def center(self):
         if self.state.get("is_sitting", False):
@@ -98,6 +104,10 @@ class MicroServo:
 
     def stop(self):
         self.servo.detach()
+        # A detached servo must receive PWM again even at the same angle.
+        self._last_commanded_us = None
+        self.state["tilt_pwm_active"] = False
+        self.state["tilt_active"] = False
 
 
 class HeadBehavior:
@@ -188,6 +198,7 @@ def reset_pan_feedback(state):
     state.pop("pan_pending", None)
     state.pop("pan_blocked_x", None)
     state.pop("pan_limit", None)
+    state.pop("pan_check_warn_time", None)
 
 
 def pan_limit_for_target(state, cx):
@@ -227,16 +238,13 @@ def update_pan_readback(kondo, state):
 
 
 def pan_feedback_ready(state, cx, now):
-    """Prevent successive position commands without a visual response."""
+    """Pace servo commands without mistaking a moving person for a servo failure."""
     if not state.get("pan_feedback_enabled", False):
         return True
 
-    blocked_x = state.get("pan_blocked_x")
-    if blocked_x is not None:
-        # A substantial change in the tracked target permits a new correction.
-        if abs(cx - blocked_x) < 0.12:
-            return False
-        reset_pan_feedback(state)
+    # A moving target may temporarily increase the error even when the head
+    # moves correctly. Never latch a permanent hold on visual error alone.
+    state.pop("pan_blocked_x", None)
 
     pending = state.get("pan_pending")
     if pending is None:
@@ -244,7 +252,7 @@ def pan_feedback_ready(state, cx, now):
 
     previous_x, sent_at = pending
     elapsed = now - sent_at
-    if elapsed < 0.40:
+    if elapsed < 0.12:
         return False
 
     improvement = abs(0.5 - previous_x) - abs(0.5 - cx)
@@ -252,18 +260,16 @@ def pan_feedback_ready(state, cx, now):
         state.pop("pan_pending", None)
         return True
 
-    # Give the physical servo and camera pipeline time to settle. If the
-    # observed target does not move toward the center, stop accumulating pan.
-    if elapsed < 1.20:
+    # Briefly wait for the physical head and camera, then use the latest
+    # target position. Corrections remain bounded by step size and travel.
+    if elapsed < 0.24:
         return False
 
     state.pop("pan_pending", None)
-    state["pan_blocked_x"] = cx
-    if improvement < -0.012:
-        print(f"[PAN CHECK] Target moved away from center ({previous_x:.2f} -> {cx:.2f}). Holding pan; check --reverse-pan.")
-    else:
-        print(f"[PAN CHECK] No useful visual response ({previous_x:.2f} -> {cx:.2f}). Holding pan.")
-    return False
+    if improvement < -0.012 and now - state.get("pan_check_warn_time", -float("inf")) >= 3.0:
+        state["pan_check_warn_time"] = now
+        print(f"[PAN CHECK] Target moved away from center ({previous_x:.2f} -> {cx:.2f}); continuing bounded corrections. Check direction if the target is stationary.")
+    return True
 
 
 def track_face(kondo, ms, face, frame_width, frame_height, state):
@@ -273,7 +279,7 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
 
     state["last_face_seen"] = time.time()
     
-    now = time.time()
+    now = time.monotonic()
     if now - state.get("last_track_time", 0) < state.get("tracking_interval", 0.03):
         return False  
     state["last_track_time"] = now
@@ -300,7 +306,9 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
 
     # RESTORED: The direction multiplier is critical to stop reverse-drifting
     pan_change = (error_x * state.get("tracking_gain_pan", TRACKING_GAIN_PAN)) * state.get("tracking_direction", TRACKING_DIRECTION)
-    tilt_change = -1 * (error_y * (TRACKING_GAIN_TILT / 2))
+    tilt_change = -error_y * state.get("tracking_gain_tilt", TRACKING_GAIN_TILT / 2) * state.get("tracking_tilt_direction", 1.0)
+    max_tilt_step = state.get("tracking_max_tilt_step", MAX_TILT_STEP)
+    tilt_change = max(-max_tilt_step, min(max_tilt_step, tilt_change))
 
     # Smooth clamping
     max_pan_step = state.get("tracking_max_pan_step", MAX_PAN_STEP)
@@ -344,18 +352,35 @@ def track_face(kondo, ms, face, frame_width, frame_height, state):
     else:
         state.pop("pan_limit", None)
 
-    # Tilt Update & Anti-Jitter
-    if abs(error_y) > TRACKING_DEADZONE:
-        new_tilt = state["current_tilt"] + tilt_change
-        new_tilt = max(TILT_UP, min(TILT_DOWN, new_tilt))
-        new_tilt = max(500, new_tilt)
-
-        ms.set_us(new_tilt)
-        state["tilt_active"] = True
-        moved = True
+    # Tilt Update & Anti-Jitter. The calibrated pulse limits stay unchanged.
+    tilt_deadzone = state.get("tracking_tilt_deadzone", TRACKING_DEADZONE)
+    current_tilt = state["current_tilt"]
+    if abs(error_y) > tilt_deadzone:
+        tilt_up = TILT_UP_SITTING if state.get("is_sitting", False) else TILT_UP
+        new_tilt = max(tilt_up, min(TILT_DOWN, current_tilt + tilt_change))
+        if abs(new_tilt - current_tilt) >= 0.5 or not state.get("tilt_pwm_active", False):
+            applied = ms.set_us(new_tilt)
+            state["tilt_active"] = True
+            if applied is not False:
+                if DEBUG_TRACKING:
+                    print(f"[TILT] NormY: {cy:.2f} | Err: {error_y:+.2f} | Pulse: {current_tilt:.0f} -> {new_tilt:.0f} us")
+                moved = True
+        limit = tilt_up if tilt_change < 0 and new_tilt <= tilt_up else TILT_DOWN if tilt_change > 0 and new_tilt >= TILT_DOWN else None
+        if limit is not None:
+            if state.get("tilt_limit") != limit:
+                print(f"[TILT LIMIT] Pulse {limit} us, target Y={cy:.2f}", flush=True)
+            state["tilt_limit"] = limit
+        else:
+            state.pop("tilt_limit", None)
     else:
-        # If tilt is in the deadzone, detach the servo to stop the jittering
-        if state.get("tilt_active", False):
+        state.pop("tilt_limit", None)
+        # Keep a constant PWM pulse while locked rather than releasing the
+        # head under gravity. No repeated position writes inside the deadzone.
+        if state.get("tracking_hold_tilt", False):
+            if not state.get("tilt_pwm_active", False):
+                ms.set_us(current_tilt)
+            state["tilt_active"] = True
+        elif state.get("tilt_active", False):
             ms.stop()
             state["tilt_active"] = False
 

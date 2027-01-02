@@ -52,14 +52,18 @@ state = {
     "current_tilt": head_tracking.TILT_CENTER,
     "return_steps_pending": 0,
     "tracking_active": False,
-    "tracking_interval": 0.15,
-    "tracking_gain_pan": 15.0,
+    "tracking_interval": 0.12,
+    "tracking_gain_pan": 20.0,
     "tracking_max_pan_step": 4.0,
-    # Smaller horizontal deadzone, with the regular scan speed rather than
-    # 0.1 (10% of max speed). Keep the existing tilt tuning unchanged.
+    # Smaller horizontal deadzone and regular scan speed.
     "tracking_pan_deadzone": 0.04,
     "tracking_pan_speed": head_tracking.PAN_SPEED_NORMAL,
     "tracking_vertical_anchor": 0.35,
+    "tracking_tilt_deadzone": 0.05,
+    "tracking_gain_tilt": 90.0,
+    "tracking_max_tilt_step": 10.0,
+    "tracking_tilt_direction": 1.0,
+    "tracking_hold_tilt": True,
     "pan_feedback_enabled": True,
     "tracking_direction": head_tracking.TRACKING_DIRECTION,
     "distance_sensor_enabled": True,
@@ -100,6 +104,7 @@ class CandidateLock:
         self.center = None
         self.matches = 0
         self.locked_center = None
+        self.unmatched_since = None
 
     @staticmethod
     def normalized_center(candidate, width, height):
@@ -110,19 +115,33 @@ class CandidateLock:
     def separation(a, b):
         return max(abs(x - y) for x, y in zip(a, b))
 
-    def choose(self, candidates, width, height, tracking, keep_score):
+    def choose(self, candidates, width, height, tracking, keep_score, acquire_score=None):
         if not candidates:
+            if tracking and self.unmatched_since is None:
+                self.unmatched_since = time.monotonic()
             return None
         if not tracking or self.locked_center is None:
+            self.unmatched_since = None
             return max(candidates, key=lambda obj: obj.score)
 
         # Keep the existing person instead of jumping to a stronger detection
         # on the opposite side of the image.
         nearby = [obj for obj in candidates if obj.score >= keep_score and
                   self.separation(self.normalized_center(obj, width, height), self.locked_center) <= 0.20]
-        if not nearby:
-            return None
-        return min(nearby, key=lambda obj: (self.separation(self.normalized_center(obj, width, height), self.locked_center), -obj.score))
+        if nearby:
+            self.unmatched_since = None
+            return min(nearby, key=lambda obj: (self.separation(self.normalized_center(obj, width, height), self.locked_center), -obj.score))
+
+        # If a person reappears farther from the old box, don't reject them
+        # for the entire 5-second loss timeout. Re-lock only a single strong
+        # candidate after a short gap; accept() still requires consistency.
+        now = time.monotonic()
+        if self.unmatched_since is None:
+            self.unmatched_since = now
+        strong = [obj for obj in candidates if obj.score >= (keep_score if acquire_score is None else acquire_score)]
+        if now - self.unmatched_since >= 0.5 and len(strong) == 1:
+            return strong[0]
+        return None
 
     def accept(self, candidate, width, height, tracking, acquire_score, keep_score):
         minimum = keep_score if tracking else acquire_score
@@ -139,6 +158,7 @@ class CandidateLock:
         accepted = self.matches >= (2 if tracking else 3)
         if accepted:
             self.locked_center = center
+            self.unmatched_since = None
         return accepted
 
 
@@ -282,6 +302,8 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                 target_loss.reset()
                 candidate_lock.reset()
                 head_tracking.reset_pan_feedback(state)
+                if state.get("tilt_pwm_active", False):
+                    ms.stop()
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -299,6 +321,8 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                 target_loss.reset()
                 candidate_lock.reset()
                 head_tracking.reset_pan_feedback(state)
+                if state.get("tilt_pwm_active", False):
+                    ms.stop()
                 reset_search()
                 state["tracking_active"] = False
                 last_target_pan = None
@@ -352,7 +376,7 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                 best_candidate = max(candidates, key=lambda obj: obj.score) if candidates else None
                 tracking_target = candidate_lock.choose(
                     candidates, frame_width, frame_height,
-                    state["tracking_active"], keep_score
+                    state["tracking_active"], keep_score, acquire_score
                 )
                 if not candidate_lock.accept(
                     tracking_target, frame_width, frame_height,
@@ -417,6 +441,8 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
                             print(f"{COLOR_YELLOW}[VISION] Target lost for {idle_time:.1f}s ({target_loss.missed_frames} frames).{COLOR_RESET}")
                             candidate_lock.reset()
                             head_tracking.reset_pan_feedback(state)
+                            if state.get("tilt_pwm_active", False):
+                                ms.stop()
                         state["tracking_active"] = False
 
                         if obstacle_active or 2.0 < dist < DISTANCE_THRESHOLD:
@@ -473,7 +499,7 @@ async def detect_logic(mc, ms, face_mode=False, preview=None):
             frames.close()
 
 
-async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False, preview=None, pan_readback=False):
+async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False, preview=None, pan_readback=False, reverse_tilt=False):
     print(
         f"{COLOR_MAGENTA}--- Robot Control System Init (Multi-Target Mode) ---{COLOR_RESET}"
     )
@@ -482,6 +508,8 @@ async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False,
     state["pan_readback_enabled"] = pan_readback
     state["tracking_direction"] = -head_tracking.TRACKING_DIRECTION if reverse_pan else head_tracking.TRACKING_DIRECTION
     print(f"[TRACK] Pan direction: {state['tracking_direction']:+.1f}", flush=True)
+    state["tracking_tilt_direction"] = -1.0 if reverse_tilt else 1.0
+    print(f"[TRACK] Tilt direction: {state['tracking_tilt_direction']:+.1f}", flush=True)
     system_utils.setup_gpio(enable_distance_sensor=distance_sensor_enabled)
 
     ms = head_tracking.MicroServo(TILT_SERVO_PIN, state)
@@ -522,6 +550,7 @@ async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False,
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        ms.stop()
 
 
 if __name__ == "__main__":
@@ -529,6 +558,7 @@ if __name__ == "__main__":
     parser.add_argument("--face", action="store_true", help="Use the dedicated face detection model for close-up tracking")
     parser.add_argument("--no-distance-sensor", action="store_true", help="Disable ultrasonic sensing and autonomous body search movements")
     parser.add_argument("--reverse-pan", action="store_true", help="Invert horizontal tracking correction for reversed camera/servo orientation")
+    parser.add_argument("--reverse-tilt", action="store_true", help="Invert vertical tracking correction if the tilt servo is mounted in reverse")
     parser.add_argument("--preview", action="store_true", help="Show a live camera window with target boxes and tracking feedback")
     parser.add_argument("--pan-readback", action="store_true", help="Read the RCB-4 head position every two seconds while tracking for diagnostics")
     args = parser.parse_args()
@@ -539,7 +569,7 @@ if __name__ == "__main__":
                 preview = vision.TrackingPreview()
             except RuntimeError as exc:
                 parser.exit(1, f"[PREVIEW] {exc}\n")
-        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan, preview=preview, pan_readback=args.pan_readback))
+        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan, preview=preview, pan_readback=args.pan_readback, reverse_tilt=args.reverse_tilt))
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:

@@ -73,14 +73,17 @@ def render_tracking_preview(frame, candidates, target, target_name, state, motio
     amber = (0, 190, 255)
     white = (245, 245, 245)
     gray = (170, 170, 170)
-    red = (70, 70, 255)
+    tilt_deadzone = state.get("tracking_tilt_deadzone", 0.08)
 
-    # Image center and horizontal tracking deadzone.
+    # Image center and both tracking deadzones.
     cv2.line(view, (width // 2, 0), (width // 2, height - 1), white, 1, cv2.LINE_AA)
     for boundary in (0.5 - deadzone, 0.5 + deadzone):
         x = int(width * boundary)
         cv2.line(view, (x, 0), (x, height - 1), gray, 1, cv2.LINE_AA)
-    cv2.line(view, (width // 2 - 12, height // 2), (width // 2 + 12, height // 2), white, 1)
+    cv2.line(view, (0, height // 2), (width - 1, height // 2), white, 1, cv2.LINE_AA)
+    for boundary in (0.5 - tilt_deadzone, 0.5 + tilt_deadzone):
+        y = int(height * boundary)
+        cv2.line(view, (0, y), (width - 1, y), gray, 1, cv2.LINE_AA)
 
     def box(obj, color, locked=False):
         x, y, w, h = map(int, obj.bbox)
@@ -96,12 +99,14 @@ def render_tracking_preview(frame, candidates, target, target_name, state, motio
         if candidate is not target:
             box(candidate, amber)
 
-    cx = None
+    cx = cy = None
     if target is not None:
         box(target, green, locked=True)
         x, y, w, h = target.bbox
         cx = (x + w / 2) / width
-        aim = (int(x + w / 2), int(y + h * state.get("tracking_vertical_anchor", 0.5)))
+        aim_y = y + h * state.get("tracking_vertical_anchor", 0.5)
+        cy = aim_y / height
+        aim = (int(x + w / 2), int(aim_y))
         cv2.drawMarker(view, aim, green, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
         status, status_color = "TRACKING", green
     elif state.get("tracking_active", False):
@@ -114,28 +119,41 @@ def render_tracking_preview(frame, candidates, target, target_name, state, motio
     if motion_busy:
         pan_status, pan_color = "BODY MOTION BUSY", amber
     elif cx is not None and abs(cx - 0.5) <= deadzone:
-        pan_status, pan_color = "CENTERED", green
+        pan_status, pan_color = "PAN CENTERED", green
     elif cx is not None and state.get("pan_limit") is not None:
         limit = state["pan_limit"]
         pan_status, pan_color = f"PAN LIMIT ({limit:+.0f} deg command)", amber
-    elif state.get("pan_blocked_x") is not None:
-        pan_status, pan_color = "PAN HOLD (feedback blocked)", red
     elif state.get("pan_pending") is not None:
-        pan_status, pan_color = "WAITING FOR PAN FEEDBACK", amber
+        pan_status, pan_color = "PAN FOLLOWING", green
     else:
         pan_status, pan_color = "PAN READY", gray
+
+    if motion_busy or cy is None:
+        tilt_status, tilt_color = "TILT WAIT", gray
+    elif abs(cy - 0.5) <= tilt_deadzone:
+        tilt_status, tilt_color = "TILT CENTERED", green
+    elif state.get("tilt_limit") is not None:
+        tilt_status, tilt_color = f"TILT LIMIT ({state['tilt_limit']} us)", amber
+    else:
+        tilt_status, tilt_color = "TILT FOLLOWING", green
 
     # Compact readable status strip above the live image.
     cv2.rectangle(view, (0, 0), (width, 60), (18, 18, 18), -1)
     cv2.putText(view, status, (8, 20), font, 0.55, status_color, 1, cv2.LINE_AA)
     cv2.putText(view, pan_status, (8, 41), font, 0.48, pan_color, 1, cv2.LINE_AA)
+    cv2.putText(view, tilt_status, (width // 2, 41), font, 0.48, tilt_color, 1, cv2.LINE_AA)
     x_text = f"X: {cx:.2f}" if cx is not None else "X: --"
-    readout = f"{x_text}  |  Cmd: {state.get('current_pan', 0):+.1f} deg  |  Dir: {state.get('tracking_direction', 1):+.0f}"
+    y_text = f"Y: {cy:.2f}" if cy is not None else "Y: --"
+    readout = f"{x_text}  {y_text}  |  Pan: {state.get('current_pan', 0):+.1f} deg  |  Dir: {state.get('tracking_direction', 1):+.0f}"
     if state.get("pan_readback_enabled", False):
         reported = state.get("pan_readback")
         readout += f"  |  RCB: {reported:+.1f}" if reported is not None else "  |  RCB: --"
-    cv2.rectangle(view, (0, height - 26), (width, height), (18, 18, 18), -1)
-    cv2.putText(view, readout, (8, height - 8), font, 0.44, white, 1, cv2.LINE_AA)
+    tilt_pulse = state.get("tilt_command_us", state.get("current_tilt", 0))
+    pwm = "ON" if state.get("tilt_pwm_active", False) else "OFF"
+    tilt_readout = f"Tilt: {tilt_pulse:.0f} us  |  PWM: {pwm}  |  Dir: {state.get('tracking_tilt_direction', 1):+.0f}"
+    cv2.rectangle(view, (0, height - 42), (width, height), (18, 18, 18), -1)
+    cv2.putText(view, readout, (8, height - 24), font, 0.44, white, 1, cv2.LINE_AA)
+    cv2.putText(view, tilt_readout, (8, height - 8), font, 0.44, white, 1, cv2.LINE_AA)
     cv2.putText(view, "Q / Esc: stop", (max(8, width - 125), height - 8), font, 0.42, gray, 1, cv2.LINE_AA)
     return view
 
