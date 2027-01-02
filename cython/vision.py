@@ -1,4 +1,6 @@
 # vision.py
+import os
+import sys
 import cv2
 import numpy as np
 from ai_edge_litert.interpreter import Interpreter, load_delegate
@@ -60,6 +62,117 @@ def draw_objects(frame, objects, labels=None):
                 thickness, 
                 cv2.LINE_AA
             )
+
+
+def render_tracking_preview(frame, candidates, target, target_name, state, motion_busy=False, deadzone=0.08):
+    """Draw tracking diagnostics on a copy, never on a frame used for inference."""
+    view = frame.copy()
+    height, width = view.shape[:2]
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    green = (70, 235, 90)
+    amber = (0, 190, 255)
+    white = (245, 245, 245)
+    gray = (170, 170, 170)
+    red = (70, 70, 255)
+
+    # Image center and horizontal tracking deadzone.
+    cv2.line(view, (width // 2, 0), (width // 2, height - 1), white, 1, cv2.LINE_AA)
+    for boundary in (0.5 - deadzone, 0.5 + deadzone):
+        x = int(width * boundary)
+        cv2.line(view, (x, 0), (x, height - 1), gray, 1, cv2.LINE_AA)
+    cv2.line(view, (width // 2 - 12, height // 2), (width // 2 + 12, height // 2), white, 1)
+
+    def box(obj, color, locked=False):
+        x, y, w, h = map(int, obj.bbox)
+        cv2.rectangle(view, (x, y), (x + w, y + h), color, 3 if locked else 1)
+        text = f"{'LOCK ' if locked else ''}{target_name} {obj.score:.0%}"
+        (tw, th), _ = cv2.getTextSize(text, font, 0.5, 1)
+        y_text = min(height - 4, max(65 + th, y - 5))
+        x_text = max(0, min(x, width - tw - 6))
+        cv2.rectangle(view, (x_text, y_text - th - 4), (x_text + tw + 6, y_text + 4), (18, 18, 18), -1)
+        cv2.putText(view, text, (x_text + 3, y_text), font, 0.5, color, 1, cv2.LINE_AA)
+
+    for candidate in candidates:
+        if candidate is not target:
+            box(candidate, amber)
+
+    cx = None
+    if target is not None:
+        box(target, green, locked=True)
+        x, y, w, h = target.bbox
+        cx = (x + w / 2) / width
+        aim = (int(x + w / 2), int(y + h * state.get("tracking_vertical_anchor", 0.5)))
+        cv2.drawMarker(view, aim, green, cv2.MARKER_CROSS, 18, 2, cv2.LINE_AA)
+        status, status_color = "TRACKING", green
+    elif state.get("tracking_active", False):
+        status, status_color = "TARGET TEMPORARILY LOST", amber
+    elif candidates:
+        status, status_color = "ACQUIRING", amber
+    else:
+        status, status_color = "SEARCHING" if state.get("search_stage", 0) else "NO TARGET", gray
+
+    if motion_busy:
+        pan_status, pan_color = "BODY MOTION BUSY", amber
+    elif state.get("pan_blocked_x") is not None:
+        pan_status, pan_color = "PAN HOLD (feedback blocked)", red
+    elif state.get("pan_pending") is not None:
+        pan_status, pan_color = "WAITING FOR PAN FEEDBACK", amber
+    elif cx is not None and abs(cx - 0.5) <= deadzone:
+        pan_status, pan_color = "CENTERED", green
+    else:
+        pan_status, pan_color = "PAN READY", gray
+
+    # Compact readable status strip above the live image.
+    cv2.rectangle(view, (0, 0), (width, 60), (18, 18, 18), -1)
+    cv2.putText(view, status, (8, 20), font, 0.55, status_color, 1, cv2.LINE_AA)
+    cv2.putText(view, pan_status, (8, 41), font, 0.48, pan_color, 1, cv2.LINE_AA)
+    x_text = f"X: {cx:.2f}" if cx is not None else "X: --"
+    readout = f"{x_text}  |  Pan: {state.get('current_pan', 0):+.1f} deg  |  Dir: {state.get('tracking_direction', 1):+.0f}"
+    cv2.rectangle(view, (0, height - 26), (width, height), (18, 18, 18), -1)
+    cv2.putText(view, readout, (8, height - 8), font, 0.44, white, 1, cv2.LINE_AA)
+    cv2.putText(view, "Q / Esc: stop", (max(8, width - 125), height - 8), font, 0.42, gray, 1, cv2.LINE_AA)
+    return view
+
+
+class TrackingPreview:
+    """Optional desktop preview. All GUI calls remain on the main thread."""
+
+    TITLE = "Kondo - Live Tracking"
+
+    def __init__(self):
+        if sys.platform.startswith("linux") and not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+            raise RuntimeError("Preview requires a desktop display. Run from a terminal in your CM5 desktop/VNC session.")
+        try:
+            cv2.namedWindow(self.TITLE, cv2.WINDOW_NORMAL)
+            cv2.resizeWindow(self.TITLE, 480, 360)
+        except cv2.error as exc:
+            self.close()
+            raise RuntimeError(f"OpenCV could not open the preview window: {exc}") from exc
+
+    def show(self, frame, candidates, target, target_name, state, motion_busy=False, deadzone=0.08):
+        try:
+            view = render_tracking_preview(frame, candidates, target, target_name, state, motion_busy, deadzone)
+            cv2.imshow(self.TITLE, view)
+            key = cv2.waitKey(1) & 0xFF
+            if key in (ord("q"), ord("Q"), 27):
+                return False
+            try:
+                # Some Wayland backends do not support window visibility.
+                visibility = cv2.getWindowProperty(self.TITLE, cv2.WND_PROP_VISIBLE)
+                if 0 <= visibility < 1:
+                    return False
+            except cv2.error:
+                pass
+            return True
+        except cv2.error as exc:
+            print(f"[PREVIEW] Display failed: {exc}", flush=True)
+            return False
+
+    def close(self):
+        try:
+            cv2.destroyWindow(self.TITLE)
+        except cv2.error:
+            pass
 
 
 class VisionBridge:

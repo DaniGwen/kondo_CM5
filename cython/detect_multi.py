@@ -36,6 +36,10 @@ PERSON_KEEP_SCORE = 0.25
 FACE_ACQUIRE_SCORE = 0.50
 FACE_KEEP_SCORE = 0.35
 
+
+class PreviewQuit(Exception):
+    pass
+
 # Shared State
 state = {
     "last_face_seen_time": time.time(),
@@ -218,7 +222,7 @@ async def idle_manager_task(mc, ms):
         await asyncio.sleep(5.0 if state["is_sitting"] else 1.0)
 
 
-async def detect_logic(mc, ms, face_mode=False):
+async def detect_logic(mc, ms, face_mode=False, preview=None):
     model_path = models.FACE_DETECTION_MODEL if face_mode else models.OBJECT_DETECTION_MODEL
     print(f"{COLOR_MAGENTA}Loading {'Face' if face_mode else 'Multi-Object'} Vision Model...{COLOR_RESET}")
     detector = VisionBridge(model_path)
@@ -378,9 +382,6 @@ async def detect_logic(mc, ms, face_mode=False):
                     state["tracking_active"] = True
                     state["last_target_seen_time"] = time.time()
                     state["last_face_seen_time"] = state["last_target_seen_time"]
-                    vision.draw_objects(frame, [tracking_target], labels=label_map)
-                else:
-                    vision.draw_objects(frame, all_objects, labels=label_map)
 
                 obstacle_active = False
                 if state["distance_sensor_enabled"]:
@@ -443,6 +444,15 @@ async def detect_logic(mc, ms, face_mode=False):
                 if state["distance_sensor_enabled"]:
                     await manual_servo_controller.handle_dynamic_lean(state, mc)
 
+                if preview is not None and not preview.show(
+                    frame, candidates, tracking_target,
+                    tracking_target_name or ("face" if face_mode else "person"),
+                    state, motion_busy=mc.locked(), deadzone=head_tracking.TRACKING_DEADZONE
+                ):
+                    raise PreviewQuit()
+
+           except PreviewQuit:
+                raise
            except Exception as e:
                 import traceback
                 print(f"{COLOR_RED}[LOOP ERROR] {type(e).__name__}: {e}{COLOR_RESET}")
@@ -457,7 +467,7 @@ async def detect_logic(mc, ms, face_mode=False):
             frames.close()
 
 
-async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False):
+async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False, preview=None):
     print(
         f"{COLOR_MAGENTA}--- Robot Control System Init (Multi-Target Mode) ---{COLOR_RESET}"
     )
@@ -492,12 +502,19 @@ async def main(face_mode=False, distance_sensor_enabled=True, reverse_pan=False)
     rotate_head_event.clear()
 
     tasks = [
-        idle_manager_task(mc, ms),
-        detect_logic(mc, ms, face_mode=face_mode),
+        asyncio.create_task(idle_manager_task(mc, ms)),
+        asyncio.create_task(detect_logic(mc, ms, face_mode=face_mode, preview=preview)),
     ]
     if distance_sensor_enabled:
-        tasks.append(distance_sensor.distance_task(state, TRIG_PIN, ECHO_PIN))
-    await asyncio.gather(*tasks)
+        tasks.append(asyncio.create_task(distance_sensor.distance_task(state, TRIG_PIN, ECHO_PIN)))
+    try:
+        await asyncio.gather(*tasks)
+    except PreviewQuit:
+        print("[PREVIEW] Stop requested.")
+    finally:
+        for task in tasks:
+            task.cancel()
+        await asyncio.gather(*tasks, return_exceptions=True)
 
 
 if __name__ == "__main__":
@@ -505,10 +522,19 @@ if __name__ == "__main__":
     parser.add_argument("--face", action="store_true", help="Use the dedicated face detection model for close-up tracking")
     parser.add_argument("--no-distance-sensor", action="store_true", help="Disable ultrasonic sensing and autonomous body search movements")
     parser.add_argument("--reverse-pan", action="store_true", help="Invert horizontal tracking correction for reversed camera/servo orientation")
+    parser.add_argument("--preview", action="store_true", help="Show a live camera window with target boxes and tracking feedback")
     args = parser.parse_args()
+    preview = None
     try:
-        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan))
+        if args.preview:
+            try:
+                preview = vision.TrackingPreview()
+            except RuntimeError as exc:
+                parser.exit(1, f"[PREVIEW] {exc}\n")
+        asyncio.run(main(face_mode=args.face, distance_sensor_enabled=not args.no_distance_sensor, reverse_pan=args.reverse_pan, preview=preview))
     except KeyboardInterrupt:
         print("\nStopping...")
     finally:
+        if preview is not None:
+            preview.close()
         system_utils.cleanup_gpio()
